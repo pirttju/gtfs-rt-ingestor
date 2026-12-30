@@ -10,7 +10,7 @@ pub mod gtfs_rt {
 }
 
 use anyhow::{Context, Result};
-use auth::{HeaderAuthConfig, SecretResolver};
+use auth::{FeedAuthConfig, FeedEndpoint, SecretResolver};
 use chrono_tz::Tz;
 use deadpool_postgres::{Config, Pool, Runtime};
 use redis::aio::ConnectionManager;
@@ -25,9 +25,9 @@ use tracing::{error, info, warn};
 use trip_updates::{RtFeedConfig, TripUpdatesWorker};
 use vehicle_positions::{VehicleFeedConfig, VehiclePositionsWorker};
 
-const SERVICE_ALERTS_INTERVAL: Duration = Duration::from_secs(300); // Every 5 minutes
 const TRIP_UPDATES_INTERVAL: Duration = Duration::from_secs(120); // Every 2 minutes
 const VEHICLE_POS_INTERVAL: Duration = Duration::from_secs(10); // Every 10 seconds
+const SERVICE_ALERTS_INTERVAL: Duration = Duration::from_secs(300); // Every 5 minutes
 const PARTITION_MAINT_INTERVAL: Duration = Duration::from_secs(3600); // Hourly
 
 struct ActiveFeed {
@@ -37,7 +37,7 @@ struct ActiveFeed {
     trip_updates_url: Option<String>,
     vehicle_pos_url: Option<String>,
     alerts_url: Option<String>,
-    auth_headers: HeaderAuthConfig,
+    auth: FeedAuthConfig,
 }
 
 #[tokio::main]
@@ -59,16 +59,16 @@ async fn main() -> Result<()> {
         .create_pool(Some(Runtime::Tokio1), NoTls)
         .context("creating PostgreSQL pool")?;
 
-    // 2. Ensure daily partitions exist before any realtime workers start writing
-    run_partition_maintenance(&pool).await?;
+    // 2. Ensure daily partitions exist and prune expired data before starting workers
+    run_maintenance(&pool).await?;
 
     // 3. Optional Tile38 live vehicle cache (enabled when TILE38_URL is set)
     let tile38 = connect_tile38().await?;
 
     // 4. Shared HTTP client, secret resolver, and static trip cache
     let http = reqwest::Client::builder()
-        .user_agent("gtfs-rt-ingestor/0.1")
-        .timeout(Duration::from_secs(10))
+        .user_agent("gtfs-enthusiast-backend/0.1")
+        .timeout(Duration::from_secs(20))
         .build()
         .context("building HTTP client")?;
 
@@ -84,7 +84,7 @@ async fn main() -> Result<()> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let mut handles = Vec::new();
 
-    // 6. Background hourly partition maintenance (create future / drop > 7d)
+    // 6. Background hourly partition & alert retention maintenance
     {
         let pool = pool.clone();
         let mut rx = shutdown_rx.clone();
@@ -96,12 +96,12 @@ async fn main() -> Result<()> {
             loop {
                 tokio::select! {
                     _ = ticker.tick() => {
-                        if let Err(e) = run_partition_maintenance(&pool).await {
-                            error!("Partition maintenance failed: {e:#}");
+                        if let Err(e) = run_maintenance(&pool).await {
+                            error!("Partition/retention maintenance failed: {e:#}");
                         }
                     }
                     _ = rx.changed() => {
-                        info!("Stopping partition maintenance task");
+                        info!("Stopping maintenance task");
                         break;
                     }
                 }
@@ -109,13 +109,13 @@ async fn main() -> Result<()> {
         }));
     }
 
-    // 7. Spawn isolated per-feed tasks
+    // 7. Spawn isolated per-feed TripUpdates (2m), VehiclePositions (10s), and ServiceAlerts (5m) tasks
     let mut tu_count = 0usize;
     let mut vp_count = 0usize;
     let mut alerts_count = 0usize;
 
     for feed in feeds {
-        // --- TripUpdates worker ---
+        // --- TripUpdates worker (every 2 minutes) ---
         if let Some(url) = feed.trip_updates_url {
             let idx = tu_count;
             tu_count += 1;
@@ -125,7 +125,7 @@ async fn main() -> Result<()> {
                 slug: feed.slug.clone(),
                 timezone: feed.timezone,
                 trip_updates_url: url,
-                auth_headers: feed.auth_headers.clone(),
+                auth_headers: feed.auth.for_endpoint(FeedEndpoint::TripUpdates).clone(),
             };
 
             let mut worker = TripUpdatesWorker::new(
@@ -138,7 +138,6 @@ async fn main() -> Result<()> {
             let mut rx = shutdown_rx.clone();
 
             handles.push(tokio::spawn(async move {
-                // Stagger startup across feeds to avoid synchronized load spikes
                 let stagger = Duration::from_millis((idx as u64) * 500);
                 tokio::select! {
                     _ = tokio::time::sleep(stagger) => {}
@@ -164,7 +163,7 @@ async fn main() -> Result<()> {
             }));
         }
 
-        // --- VehiclePositions worker ---
+        // --- VehiclePositions worker (every 10 seconds) ---
         if let Some(url) = feed.vehicle_pos_url {
             let idx = vp_count;
             vp_count += 1;
@@ -174,7 +173,10 @@ async fn main() -> Result<()> {
                 slug: feed.slug.clone(),
                 timezone: feed.timezone,
                 vehicle_pos_url: url,
-                auth_headers: feed.auth_headers.clone(),
+                auth_headers: feed
+                    .auth
+                    .for_endpoint(FeedEndpoint::VehiclePositions)
+                    .clone(),
             };
 
             let mut worker = VehiclePositionsWorker::new(
@@ -188,7 +190,6 @@ async fn main() -> Result<()> {
             let mut rx = shutdown_rx.clone();
 
             handles.push(tokio::spawn(async move {
-                // Spread 10-second polls evenly across the interval
                 let stagger = Duration::from_millis((idx as u64) * 300);
                 tokio::select! {
                     _ = tokio::time::sleep(stagger) => {}
@@ -214,7 +215,7 @@ async fn main() -> Result<()> {
             }));
         }
 
-        // --- ServiceAlerts worker ---
+        // --- ServiceAlerts worker (every 5 minutes) ---
         if let Some(url) = feed.alerts_url {
             let idx = alerts_count;
             alerts_count += 1;
@@ -223,7 +224,7 @@ async fn main() -> Result<()> {
                 feed_id: feed.feed_id,
                 slug: feed.slug.clone(),
                 alerts_url: url,
-                auth_headers: feed.auth_headers.clone(),
+                auth_headers: feed.auth.for_endpoint(FeedEndpoint::Alerts).clone(),
             };
 
             let mut worker = ServiceAlertsWorker::new(
@@ -283,7 +284,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn run_partition_maintenance(pool: &Pool) -> Result<()> {
+async fn run_maintenance(pool: &Pool) -> Result<()> {
     partitions::maintain_date_partitions(pool).await?;
     partitions::maintain_timestamp_partitions(pool).await?;
     partitions::prune_expired_alerts(pool).await?;
@@ -331,7 +332,7 @@ async fn load_active_rt_feeds(pool: &Pool) -> Result<Vec<ActiveFeed>> {
         let timezone: Tz = tz_str
             .parse()
             .with_context(|| format!("invalid IANA timezone '{tz_str}' for feed '{slug}'"))?;
-        let Json(auth_headers): Json<HeaderAuthConfig> = r.get(6);
+        let Json(auth): Json<FeedAuthConfig> = r.get(6);
 
         feeds.push(ActiveFeed {
             feed_id: r.get(0),
@@ -340,7 +341,7 @@ async fn load_active_rt_feeds(pool: &Pool) -> Result<Vec<ActiveFeed>> {
             trip_updates_url: r.get(3),
             vehicle_pos_url: r.get(4),
             alerts_url: r.get(5),
-            auth_headers,
+            auth,
         });
     }
     Ok(feeds)
