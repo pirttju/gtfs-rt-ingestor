@@ -483,13 +483,15 @@ impl VehiclePositionsWorker {
             return Ok(());
         }
 
-        let collection = format!("vehicles:{}", self.feed.feed_id);
         let mut pipe = redis::pipe();
-
         for item in batch {
+            let key = format!("{}:{}", self.feed.feed_id, item.vehicle_id);
             pipe.cmd("SET")
-                .arg(&collection)
-                .arg(&item.vehicle_id)
+                .arg("vehicles")
+                .arg(&key)
+                .arg("FIELD")
+                .arg("feed_id")
+                .arg(self.feed.feed_id)
                 .arg("FIELD")
                 .arg("route_type")
                 .arg(item.route_type_field)
