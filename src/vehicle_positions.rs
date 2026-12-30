@@ -13,7 +13,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration as StdDuration;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 const INSERT_CHUNK_SIZE: usize = 5_000;
 const TILE38_TTL_SECS: usize = 300; // Auto-expire offline vehicles after 5 minutes

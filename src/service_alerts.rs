@@ -141,6 +141,7 @@ impl ServiceAlertsWorker {
             }
             let Some(alert) = &entity.alert else { continue };
 
+            #[allow(deprecated)]
             let active_periods = serde_json::to_value(convert_periods(&alert.active_period))?;
             let informed_entities = serde_json::to_value(convert_entities(&alert.informed_entity))?;
             let header_text = convert_translated(alert.header_text.as_ref())?;
