@@ -109,9 +109,10 @@ async fn main() -> Result<()> {
         }));
     }
 
-    // 7. Spawn isolated per-feed TripUpdates & VehiclePositions tasks
+    // 7. Spawn isolated per-feed tasks
     let mut tu_count = 0usize;
     let mut vp_count = 0usize;
+    let mut alerts_count = 0usize;
 
     for feed in feeds {
         // --- TripUpdates worker ---
@@ -263,6 +264,7 @@ async fn main() -> Result<()> {
     info!(
         trip_update_workers = tu_count,
         vehicle_pos_workers = vp_count,
+        service_alert_workers = alerts_count,
         "GTFS-RT ingestor running"
     );
 
@@ -312,7 +314,11 @@ async fn load_active_rt_feeds(pool: &Pool) -> Result<Vec<ActiveFeed>> {
             "SELECT feed_id, slug, timezone, trip_updates_url, vehicle_pos_url, alerts_url, auth_headers
              FROM meta.feeds
              WHERE is_active = TRUE
-               AND (trip_updates_url IS NOT NULL OR vehicle_pos_url IS NOT NULL OR alerts_url IS NOT NULL)
+               AND (
+                   trip_updates_url IS NOT NULL
+                   OR vehicle_pos_url IS NOT NULL
+                   OR alerts_url IS NOT NULL
+               )
              ORDER BY feed_id",
             &[],
         )
@@ -325,7 +331,7 @@ async fn load_active_rt_feeds(pool: &Pool) -> Result<Vec<ActiveFeed>> {
         let timezone: Tz = tz_str
             .parse()
             .with_context(|| format!("invalid IANA timezone '{tz_str}' for feed '{slug}'"))?;
-        let Json(auth_headers): Json<HeaderAuthConfig> = r.get(5);
+        let Json(auth_headers): Json<HeaderAuthConfig> = r.get(6);
 
         feeds.push(ActiveFeed {
             feed_id: r.get(0),
@@ -333,6 +339,7 @@ async fn load_active_rt_feeds(pool: &Pool) -> Result<Vec<ActiveFeed>> {
             timezone,
             trip_updates_url: r.get(3),
             vehicle_pos_url: r.get(4),
+            alerts_url: r.get(5),
             auth_headers,
         });
     }
