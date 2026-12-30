@@ -125,3 +125,21 @@ pub async fn maintain_timestamp_partitions(pool: &Pool) -> Result<()> {
 
     Ok(())
 }
+
+/// Deletes ended service alerts older than 7 days while preserving long-running active alerts.
+pub async fn prune_expired_alerts(pool: &Pool) -> Result<()> {
+    let client = pool.get().await?;
+    let deleted = client
+        .execute(
+            "DELETE FROM gtfs_history.service_alerts
+             WHERE is_active = FALSE
+               AND last_seen_at < NOW() - ($1::bigint * INTERVAL '1 day')",
+            &[&RETENTION_DAYS],
+        )
+        .await?;
+
+    if deleted > 0 {
+        info!(deleted, "Pruned expired service_alerts (> {RETENTION_DAYS}d)");
+    }
+    Ok(())
+}

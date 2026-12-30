@@ -1,5 +1,6 @@
 mod auth;
 mod partitions;
+mod service_alerts;
 mod static_cache;
 mod trip_updates;
 mod vehicle_positions;
@@ -13,6 +14,7 @@ use auth::{HeaderAuthConfig, SecretResolver};
 use chrono_tz::Tz;
 use deadpool_postgres::{Config, Pool, Runtime};
 use redis::aio::ConnectionManager;
+use service_alerts::{AlertFeedConfig, ServiceAlertsWorker};
 use static_cache::StaticTripCache;
 use std::time::Duration;
 use tokio::signal;
@@ -23,6 +25,7 @@ use tracing::{error, info, warn};
 use trip_updates::{RtFeedConfig, TripUpdatesWorker};
 use vehicle_positions::{VehicleFeedConfig, VehiclePositionsWorker};
 
+const SERVICE_ALERTS_INTERVAL: Duration = Duration::from_secs(300); // Every 5 minutes
 const TRIP_UPDATES_INTERVAL: Duration = Duration::from_secs(120); // Every 2 minutes
 const VEHICLE_POS_INTERVAL: Duration = Duration::from_secs(10); // Every 10 seconds
 const PARTITION_MAINT_INTERVAL: Duration = Duration::from_secs(3600); // Hourly
@@ -33,6 +36,7 @@ struct ActiveFeed {
     timezone: Tz,
     trip_updates_url: Option<String>,
     vehicle_pos_url: Option<String>,
+    alerts_url: Option<String>,
     auth_headers: HeaderAuthConfig,
 }
 
@@ -208,6 +212,52 @@ async fn main() -> Result<()> {
                 }
             }));
         }
+
+        // --- ServiceAlerts worker ---
+        if let Some(url) = feed.alerts_url {
+            let idx = alerts_count;
+            alerts_count += 1;
+
+            let cfg = AlertFeedConfig {
+                feed_id: feed.feed_id,
+                slug: feed.slug.clone(),
+                alerts_url: url,
+                auth_headers: feed.auth_headers.clone(),
+            };
+
+            let mut worker = ServiceAlertsWorker::new(
+                cfg.clone(),
+                http.clone(),
+                pool.clone(),
+                secrets.clone(),
+            );
+            let mut rx = shutdown_rx.clone();
+
+            handles.push(tokio::spawn(async move {
+                let stagger = Duration::from_millis((idx as u64) * 500);
+                tokio::select! {
+                    _ = tokio::time::sleep(stagger) => {}
+                    _ = rx.changed() => return,
+                }
+
+                let mut ticker = tokio::time::interval(SERVICE_ALERTS_INTERVAL);
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+                loop {
+                    tokio::select! {
+                        _ = ticker.tick() => {
+                            if let Err(e) = worker.poll_once().await {
+                                error!(feed = %cfg.slug, "ServiceAlerts poll failed: {e:#}");
+                            }
+                        }
+                        _ = rx.changed() => {
+                            info!(feed = %cfg.slug, "Stopping ServiceAlerts worker");
+                            break;
+                        }
+                    }
+                }
+            }));
+        }
     }
 
     info!(
@@ -234,6 +284,7 @@ async fn main() -> Result<()> {
 async fn run_partition_maintenance(pool: &Pool) -> Result<()> {
     partitions::maintain_date_partitions(pool).await?;
     partitions::maintain_timestamp_partitions(pool).await?;
+    partitions::prune_expired_alerts(pool).await?;
     Ok(())
 }
 
@@ -258,10 +309,10 @@ async fn load_active_rt_feeds(pool: &Pool) -> Result<Vec<ActiveFeed>> {
     let client = pool.get().await?;
     let rows = client
         .query(
-            "SELECT feed_id, slug, timezone, trip_updates_url, vehicle_pos_url, auth_headers
+            "SELECT feed_id, slug, timezone, trip_updates_url, vehicle_pos_url, alerts_url, auth_headers
              FROM meta.feeds
              WHERE is_active = TRUE
-               AND (trip_updates_url IS NOT NULL OR vehicle_pos_url IS NOT NULL)
+               AND (trip_updates_url IS NOT NULL OR vehicle_pos_url IS NOT NULL OR alerts_url IS NOT NULL)
              ORDER BY feed_id",
             &[],
         )
