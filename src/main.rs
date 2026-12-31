@@ -2,6 +2,7 @@ mod auth;
 mod partitions;
 mod service_alerts;
 mod static_cache;
+mod trip_key;
 mod trip_updates;
 mod vehicle_positions;
 
@@ -22,6 +23,7 @@ use tokio::sync::watch;
 use tokio_postgres::types::Json;
 use tokio_postgres::NoTls;
 use tracing::{error, info, warn};
+use trip_key::TripKeyMode;
 use trip_updates::{RtFeedConfig, TripUpdatesWorker};
 use vehicle_positions::{VehicleFeedConfig, VehiclePositionsWorker};
 
@@ -38,6 +40,7 @@ struct ActiveFeed {
     vehicle_pos_url: Option<String>,
     alerts_url: Option<String>,
     auth: FeedAuthConfig,
+    trip_key_mode: TripKeyMode,
 }
 
 #[tokio::main]
@@ -126,6 +129,7 @@ async fn main() -> Result<()> {
                 timezone: feed.timezone,
                 trip_updates_url: url,
                 auth_headers: feed.auth.for_endpoint(FeedEndpoint::TripUpdates).clone(),
+                trip_key_mode: feed.trip_key_mode,
             };
 
             let mut worker = TripUpdatesWorker::new(
@@ -177,6 +181,7 @@ async fn main() -> Result<()> {
                     .auth
                     .for_endpoint(FeedEndpoint::VehiclePositions)
                     .clone(),
+                trip_key_mode: feed.trip_key_mode,
             };
 
             let mut worker = VehiclePositionsWorker::new(
@@ -312,7 +317,8 @@ async fn load_active_rt_feeds(pool: &Pool) -> Result<Vec<ActiveFeed>> {
     let client = pool.get().await?;
     let rows = client
         .query(
-            "SELECT feed_id, slug, timezone, trip_updates_url, vehicle_pos_url, alerts_url, auth_headers
+            "SELECT feed_id, slug, timezone, trip_updates_url, vehicle_pos_url,
+                    alerts_url, auth_headers, trip_key_mode
              FROM meta.feeds
              WHERE is_active = TRUE
                AND (
@@ -333,6 +339,7 @@ async fn load_active_rt_feeds(pool: &Pool) -> Result<Vec<ActiveFeed>> {
             .parse()
             .with_context(|| format!("invalid IANA timezone '{tz_str}' for feed '{slug}'"))?;
         let Json(auth): Json<FeedAuthConfig> = r.get(6);
+        let trip_key_mode = TripKeyMode::from_db(r.get::<_, &str>(7));
 
         feeds.push(ActiveFeed {
             feed_id: r.get(0),
@@ -342,6 +349,7 @@ async fn load_active_rt_feeds(pool: &Pool) -> Result<Vec<ActiveFeed>> {
             vehicle_pos_url: r.get(4),
             alerts_url: r.get(5),
             auth,
+            trip_key_mode,
         });
     }
     Ok(feeds)

@@ -1,6 +1,7 @@
 use crate::auth::{HeaderAuthConfig, SecretResolver};
 use crate::gtfs_rt::FeedMessage;
 use crate::static_cache::{StaticTripCache, StaticTripSnapshot};
+use crate::trip_key::{CompositeLookup, TripKeyMode};
 use crate::trip_updates::{gtfs_sec_to_utc, infer_service_date};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
@@ -25,6 +26,7 @@ pub struct VehicleFeedConfig {
     pub timezone: Tz,
     pub vehicle_pos_url: String,
     pub auth_headers: HeaderAuthConfig,
+    pub trip_key_mode: TripKeyMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,21 +220,42 @@ impl VehiclePositionsWorker {
             .filter(|&t| t >= now_utc - Duration::hours(24) && t <= now_utc + Duration::minutes(5))
             .unwrap_or(now_utc);
 
-        // Batch-resolve static trip metadata for active vehicles
-        let trip_ids: Vec<String> = feed_msg
-            .entity
-            .iter()
-            .filter_map(|e| e.vehicle.as_ref()?.trip.as_ref()?.trip_id.clone())
-            .filter(|s| !s.is_empty())
-            .collect();
+        // Batch-resolve static trip metadata according to this feed's trip_key_mode
+        let mut static_by_tid: HashMap<String, Arc<StaticTripSnapshot>> = HashMap::new();
+        let mut static_by_comp: HashMap<CompositeLookup, Arc<StaticTripSnapshot>> = HashMap::new();
 
-        let static_map: HashMap<String, Arc<StaticTripSnapshot>> = if trip_ids.is_empty() {
-            HashMap::new()
-        } else {
-            self.static_cache
-                .get_batch(&self.pool, self.feed.feed_id, &trip_ids)
-                .await?
-        };
+        match self.feed.trip_key_mode {
+            TripKeyMode::TripId => {
+                let trip_ids: Vec<String> = feed_msg
+                    .entity
+                    .iter()
+                    .filter_map(|e| e.vehicle.as_ref()?.trip.as_ref()?.trip_id.clone())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !trip_ids.is_empty() {
+                    static_by_tid = self
+                        .static_cache
+                        .get_batch(&self.pool, self.feed.feed_id, &trip_ids)
+                        .await?;
+                }
+            }
+            TripKeyMode::Composite => {
+                let comp_keys: Vec<CompositeLookup> = feed_msg
+                    .entity
+                    .iter()
+                    .filter_map(|e| {
+                        let td = e.vehicle.as_ref()?.trip.as_ref()?;
+                        CompositeLookup::from_descriptor(td, feed_time, self.feed.timezone)
+                    })
+                    .collect();
+                if !comp_keys.is_empty() {
+                    static_by_comp = self
+                        .static_cache
+                        .get_batch_composite(&self.pool, self.feed.feed_id, &comp_keys)
+                        .await?;
+                }
+            }
+        }
 
         let mut pg_rows: HashMap<(DateTime<Utc>, String), VehiclePosRow> =
             HashMap::with_capacity(feed_msg.entity.len());
@@ -277,23 +300,38 @@ impl VehiclePositionsWorker {
             let recorded_at = vp
                 .timestamp
                 .and_then(|ts| DateTime::from_timestamp(ts as i64, 0))
-                .filter(|&t| t >= now_utc - Duration::hours(24) && t <= now_utc + Duration::minutes(5))
+                .filter(|&t| {
+                    t >= now_utc - Duration::hours(24) && t <= now_utc + Duration::minutes(5)
+                })
                 .unwrap_or(feed_time);
 
             let trip_desc = vp.trip.as_ref();
-            let trip_id = trip_desc
-                .and_then(|t| t.trip_id.clone())
-                .filter(|s| !s.is_empty());
-            let static_snap = trip_id.as_deref().and_then(|tid| static_map.get(tid));
-
-            let service_date = trip_id.as_ref().map(|_| {
-                infer_service_date(
-                    trip_desc.and_then(|t| t.start_date.as_deref()),
-                    static_snap.and_then(|s| s.first_departure_sec()),
-                    recorded_at,
-                    self.feed.timezone,
-                )
-            });
+            let (trip_id, service_date, static_snap) = match (self.feed.trip_key_mode, trip_desc) {
+                (TripKeyMode::TripId, Some(td)) => {
+                    let tid = td.trip_id.clone().filter(|s| !s.is_empty());
+                    let snap = tid.as_deref().and_then(|id| static_by_tid.get(id));
+                    let sdate = tid.as_ref().map(|_| {
+                        infer_service_date(
+                            td.start_date.as_deref(),
+                            snap.and_then(|s| s.first_departure_sec()),
+                            feed_time,
+                            self.feed.timezone,
+                        )
+                    });
+                    (tid, sdate, snap)
+                }
+                (TripKeyMode::Composite, Some(td)) => {
+                    if let Some(key) =
+                        CompositeLookup::from_descriptor(td, feed_time, self.feed.timezone)
+                    {
+                        let snap = static_by_comp.get(&key);
+                        (Some(key.canonical_id()), Some(key.service_date), snap)
+                    } else {
+                        (None, None, None)
+                    }
+                }
+                (_, None) => (None, None, None),
+            };
 
             let route_id = trip_desc
                 .and_then(|t| t.route_id.clone())
@@ -424,7 +462,8 @@ impl VehiclePositionsWorker {
                                 feed_id: self.feed.feed_id,
                                 trip_id: tid.clone(),
                                 route_id,
-                                route_short_name: static_snap.and_then(|s| s.route_short_name.clone()),
+                                route_short_name: static_snap
+                                    .and_then(|s| s.route_short_name.clone()),
                                 route_type: static_snap.map(|s| s.route_type),
                                 direction_id,
                                 trip_headsign: static_snap.and_then(|s| s.trip_headsign.clone()),
@@ -445,7 +484,10 @@ impl VehiclePositionsWorker {
         // Flush Tile38 live map cache (non-fatal if Tile38 is briefly restarting)
         let tile38_count = tile38_batch.len();
         if let Err(err) = self.push_tile38(&tile38_batch).await {
-            warn!(feed = %self.feed.slug, "Tile38 update failed (Postgres still proceeding): {err:#}");
+            warn!(
+                feed = %self.feed.slug,
+                "Tile38 update failed (Postgres still proceeding): {err:#}"
+            );
         }
 
         // Flush deduplicated positions + newly linked trips to PostgreSQL
@@ -475,6 +517,8 @@ impl VehiclePositionsWorker {
         Ok(())
     }
 
+    /// Writes all active vehicles into the unified Tile38 `vehicles` collection (Option 1),
+    /// namespaced by `{feed_id}:{vehicle_id}` with `feed_id` and `route_type` numeric fields.
     async fn push_tile38(&mut self, batch: &[Tile38Payload]) -> Result<()> {
         let Some(conn) = self.tile38.as_mut() else {
             return Ok(());

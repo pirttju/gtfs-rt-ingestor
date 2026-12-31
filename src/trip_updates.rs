@@ -1,6 +1,7 @@
 use crate::auth::{HeaderAuthConfig, SecretResolver};
 use crate::gtfs_rt::{trip_update::StopTimeUpdate, FeedMessage};
 use crate::static_cache::{StaticTripCache, StaticTripSnapshot};
+use crate::trip_key::{CompositeLookup, TripKeyMode};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Duration, NaiveDate, TimeZone, Timelike, Utc};
 use chrono_tz::Tz;
@@ -19,6 +20,7 @@ pub struct RtFeedConfig {
     pub timezone: Tz,
     pub trip_updates_url: String,
     pub auth_headers: HeaderAuthConfig,
+    pub trip_key_mode: TripKeyMode,
 }
 
 #[derive(Debug)]
@@ -116,34 +118,59 @@ impl TripUpdatesWorker {
             self.last_header_ts = Some(ts);
         }
 
+        if !feed_msg.entity.iter().any(|e| e.trip_update.is_some()) {
+            debug!(feed = %self.feed.slug, "No trip updates in feed");
+            return Ok(());
+        }
+
         let feed_time = feed_msg
             .header
             .timestamp
             .and_then(|ts| DateTime::from_timestamp(ts as i64, 0))
             .unwrap_or_else(Utc::now);
 
-        // Collect all trip_ids to batch-resolve static metadata in one round-trip
-        let trip_ids: Vec<String> = feed_msg
-            .entity
-            .iter()
-            .filter_map(|e| e.trip_update.as_ref()?.trip.trip_id.clone())
-            .collect();
+        // Batch-resolve static metadata according to this feed's trip_key_mode
+        let mut static_by_tid: HashMap<String, Arc<StaticTripSnapshot>> = HashMap::new();
+        let mut static_by_comp: HashMap<CompositeLookup, Arc<StaticTripSnapshot>> = HashMap::new();
 
-        if trip_ids.is_empty() {
-            debug!(feed = %self.feed.slug, "No trip updates in feed");
-            return Ok(());
+        match self.feed.trip_key_mode {
+            TripKeyMode::TripId => {
+                let trip_ids: Vec<String> = feed_msg
+                    .entity
+                    .iter()
+                    .filter_map(|e| e.trip_update.as_ref()?.trip.trip_id.clone())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !trip_ids.is_empty() {
+                    static_by_tid = self
+                        .static_cache
+                        .get_batch(&self.pool, self.feed.feed_id, &trip_ids)
+                        .await?;
+                }
+            }
+            TripKeyMode::Composite => {
+                let comp_keys: Vec<CompositeLookup> = feed_msg
+                    .entity
+                    .iter()
+                    .filter_map(|e| {
+                        let tu = e.trip_update.as_ref()?;
+                        CompositeLookup::from_descriptor(&tu.trip, feed_time, self.feed.timezone)
+                    })
+                    .collect();
+                if !comp_keys.is_empty() {
+                    static_by_comp = self
+                        .static_cache
+                        .get_batch_composite(&self.pool, self.feed.feed_id, &comp_keys)
+                        .await?;
+                }
+            }
         }
-
-        let static_map = self
-            .static_cache
-            .get_batch(&self.pool, self.feed.feed_id, &trip_ids)
-            .await?;
 
         // Deduplicate by primary key so malformed duplicate feed entities never fail ON CONFLICT
         let mut trip_rows: HashMap<(NaiveDate, String), TripExecRow> =
-            HashMap::with_capacity(trip_ids.len());
+            HashMap::with_capacity(feed_msg.entity.len());
         let mut stop_rows: HashMap<(NaiveDate, String, i32), StopExecRow> =
-            HashMap::with_capacity(trip_ids.len() * 10);
+            HashMap::with_capacity(feed_msg.entity.len() * 10);
 
         let today_utc = Utc::now().date_naive();
         let min_valid_date = today_utc - Duration::days(2);
@@ -151,23 +178,37 @@ impl TripUpdatesWorker {
 
         for entity in &feed_msg.entity {
             let Some(tu) = &entity.trip_update else { continue };
-            let Some(trip_id) = tu.trip.trip_id.as_deref().filter(|s| !s.is_empty()) else {
-                continue;
+
+            let (trip_id, service_date, static_snap) = match self.feed.trip_key_mode {
+                TripKeyMode::TripId => {
+                    let Some(tid) = tu.trip.trip_id.as_deref().filter(|s| !s.is_empty()) else {
+                        continue;
+                    };
+                    let snap = static_by_tid.get(tid);
+                    let sdate = infer_service_date(
+                        tu.trip.start_date.as_deref(),
+                        snap.and_then(|s| s.first_departure_sec()),
+                        feed_time,
+                        self.feed.timezone,
+                    );
+                    (tid.to_string(), sdate, snap)
+                }
+                TripKeyMode::Composite => {
+                    let Some(key) =
+                        CompositeLookup::from_descriptor(&tu.trip, feed_time, self.feed.timezone)
+                    else {
+                        continue;
+                    };
+                    let snap = static_by_comp.get(&key);
+                    (key.canonical_id(), key.service_date, snap)
+                }
             };
 
-            let static_snap = static_map.get(trip_id);
-            let service_date = infer_service_date(
-                tu.trip.start_date.as_deref(),
-                static_snap.and_then(|s| s.first_departure_sec()),
-                feed_time,
-                self.feed.timezone,
-            );
-
-            // Guard against bogus upstream dates (e.g. 1970-01-01) that have no partition
+            // Guard against bogus upstream dates (e.g., 1970-01-01) that have no partition
             if service_date < min_valid_date || service_date > max_valid_date {
                 warn!(
                     feed = %self.feed.slug,
-                    trip_id,
+                    trip_id = %trip_id,
                     %service_date,
                     "Ignoring TripUpdate with out-of-window service_date"
                 );
@@ -198,7 +239,7 @@ impl TripUpdatesWorker {
             // Process StopTimeUpdates (with static alignment & delay propagation)
             let derived_delay = self.process_stop_updates(
                 service_date,
-                trip_id,
+                &trip_id,
                 &tu.stop_time_update,
                 static_snap.map(Arc::as_ref),
                 update_ts,
@@ -211,12 +252,13 @@ impl TripUpdatesWorker {
             let row = TripExecRow {
                 service_date,
                 feed_id: self.feed.feed_id,
-                trip_id: trip_id.to_string(),
+                trip_id: trip_id.clone(),
                 start_time_sec,
                 route_id: tu
                     .trip
                     .route_id
                     .clone()
+                    .filter(|s| !s.is_empty())
                     .or_else(|| static_snap.map(|s| s.route_id.clone())),
                 route_short_name: static_snap.and_then(|s| s.route_short_name.clone()),
                 route_type: static_snap.map(|s| s.route_type),
@@ -239,7 +281,7 @@ impl TripUpdatesWorker {
                 last_rt_update_at: update_ts,
             };
 
-            trip_rows.insert((service_date, trip_id.to_string()), row);
+            trip_rows.insert((service_date, trip_id), row);
         }
 
         let trip_batch: Vec<TripExecRow> = trip_rows.into_values().collect();
@@ -361,9 +403,11 @@ impl TripUpdatesWorker {
                             stop_id: st.stop_id.clone(),
                             scheduled_arrival_at: sched_arr,
                             scheduled_departure_at: sched_dep,
-                            actual_arrival_at: sched_arr.map(|t| t + Duration::seconds(delay as i64)),
+                            actual_arrival_at: sched_arr
+                                .map(|t| t + Duration::seconds(delay as i64)),
                             arrival_delay_sec: Some(delay),
-                            actual_departure_at: sched_dep.map(|t| t + Duration::seconds(delay as i64)),
+                            actual_departure_at: sched_dep
+                                .map(|t| t + Duration::seconds(delay as i64)),
                             departure_delay_sec: Some(delay),
                             schedule_relationship: 0,
                             updated_at,
@@ -375,7 +419,10 @@ impl TripUpdatesWorker {
             // No static schedule (e.g., ADDED / UNSCHEDULED trip): store raw realtime stops
             for (fallback_seq, stu) in updates.iter().enumerate() {
                 let Some(stop_id) = stu.stop_id.clone() else { continue };
-                let seq = stu.stop_sequence.map(|s| s as i32).unwrap_or((fallback_seq + 1) as i32);
+                let seq = stu
+                    .stop_sequence
+                    .map(|s| s as i32)
+                    .unwrap_or((fallback_seq + 1) as i32);
                 let rel = stu.schedule_relationship.unwrap_or(0) as i16;
                 let (act_arr, arr_delay) = resolve_event(stu.arrival.as_ref(), None, None);
                 let (act_dep, dep_delay) = resolve_event(stu.departure.as_ref(), None, None);
@@ -633,11 +680,12 @@ pub(crate) fn infer_service_date(
     }
 }
 
-fn parse_hhmmss_opt(s: &str) -> Option<i32> {
+/// Parses "HH:MM:SS" or "HH:MM" (including hours >= 24) into seconds since service-day midnight.
+pub(crate) fn parse_hhmmss_opt(s: &str) -> Option<i32> {
     let mut parts = s.trim().split(':');
     let h: i32 = parts.next()?.parse().ok()?;
     let m: i32 = parts.next()?.parse().ok()?;
-    let sec: i32 = parts.next()?.parse().ok()?;
+    let sec: i32 = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
     Some(h * 3600 + m * 60 + sec)
 }
 
