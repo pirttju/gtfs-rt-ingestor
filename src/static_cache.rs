@@ -42,6 +42,7 @@ impl StaticTripSnapshot {
 
 #[derive(Clone)]
 pub struct StaticTripCache {
+    /// Caches `Option<Arc<StaticTripSnapshot>>` so unknown/ADDED trips are negative-cached briefly too.
     by_trip_id: Cache<(i16, String), Option<Arc<StaticTripSnapshot>>>,
     by_composite: Cache<(i16, CompositeLookup), Option<Arc<StaticTripSnapshot>>>,
 }
@@ -50,7 +51,7 @@ impl StaticTripCache {
     pub fn new() -> Self {
         let by_trip_id = Cache::builder()
             .max_capacity(200_000)
-            .time_to_live(Duration::from_secs(30 * 60))
+            .time_to_live(Duration::from_secs(30 * 60)) // Refresh every 30 min (picks up daily static swaps)
             .build();
         let by_composite = Cache::builder()
             .max_capacity(200_000)
@@ -62,7 +63,7 @@ impl StaticTripCache {
         }
     }
 
-    /// Resolves a batch of `trip_id`s for a feed, querying PostgreSQL only for cache misses.
+    /// Batch-resolves static trips by `trip_id`, querying PostgreSQL only for cache misses.
     pub async fn get_batch(
         &self,
         pool: &Pool,
@@ -77,7 +78,7 @@ impl StaticTripCache {
                 Some(Some(snap)) => {
                     found.insert(tid.clone(), snap);
                 }
-                Some(None) => {} // Known missing (e.g. ADDED trip)
+                Some(None) => {} // Known missing (e.g., ADDED trip)
                 None => missing.push(tid.clone()),
             }
         }
@@ -153,10 +154,12 @@ impl StaticTripCache {
         for tid in missing {
             if let Some(snap) = builders.remove(&tid) {
                 let arc = Arc::new(snap);
-                self.cache.insert((feed_id, tid.clone()), Some(arc.clone())).await;
+                self.by_trip_id
+                    .insert((feed_id, tid.clone()), Some(arc.clone()))
+                    .await;
                 found.insert(tid, arc);
             } else {
-                self.cache.insert((feed_id, tid), None).await;
+                self.by_trip_id.insert((feed_id, tid), None).await;
             }
         }
 
@@ -283,7 +286,10 @@ impl StaticTripCache {
                     stops: Vec::new(),
                 },
             );
-            static_tid_to_keys.entry(static_trip_id).or_default().push(key);
+            static_tid_to_keys
+                .entry(static_trip_id)
+                .or_default()
+                .push(key);
         }
 
         // 2. Fetch ordered stop_times for all matched static trip_ids in one query
