@@ -333,10 +333,13 @@ impl VehiclePositionsWorker {
                 (_, None) => (None, None, None),
             };
 
-            let route_id = trip_desc
-                .and_then(|t| t.route_id.clone())
-                .filter(|s| !s.is_empty())
-                .or_else(|| static_snap.map(|s| s.route_id.clone()));
+            let route_id = static_snap
+                .map(|s| s.route_id.clone())
+                .or_else(|| {
+                    trip_desc
+                        .and_then(|t| t.route_id.clone())
+                        .filter(|s| !s.is_empty())
+                });
 
             let direction_id = trip_desc
                 .and_then(|t| t.direction_id.map(|d| d as i16))

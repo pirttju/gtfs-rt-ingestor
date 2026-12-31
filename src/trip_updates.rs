@@ -254,12 +254,9 @@ impl TripUpdatesWorker {
                 feed_id: self.feed.feed_id,
                 trip_id: trip_id.clone(),
                 start_time_sec,
-                route_id: tu
-                    .trip
-                    .route_id
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| static_snap.map(|s| s.route_id.clone())),
+                route_id: static_snap
+                    .map(|s| s.route_id.clone())
+                    .or_else(|| tu.trip.route_id.clone().filter(|s| !s.is_empty())),
                 route_short_name: static_snap.and_then(|s| s.route_short_name.clone()),
                 route_type: static_snap.map(|s| s.route_type),
                 direction_id: tu
