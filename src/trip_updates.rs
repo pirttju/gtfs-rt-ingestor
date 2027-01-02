@@ -1,5 +1,6 @@
 use crate::auth::{HeaderAuthConfig, SecretResolver};
 use crate::gtfs_rt::{trip_update::StopTimeUpdate, FeedMessage};
+use crate::http_limiter::RateLimitedHttp;
 use crate::static_cache::{StaticTripCache, StaticTripSnapshot};
 use crate::trip_key::{CompositeLookup, TripKeyMode};
 use anyhow::{Context, Result};
@@ -64,7 +65,7 @@ struct StopExecRow {
 
 pub struct TripUpdatesWorker {
     feed: RtFeedConfig,
-    http: reqwest::Client,
+    http: RateLimitedHttp,
     pool: Pool,
     secrets: SecretResolver,
     static_cache: StaticTripCache,
@@ -74,7 +75,7 @@ pub struct TripUpdatesWorker {
 impl TripUpdatesWorker {
     pub fn new(
         feed: RtFeedConfig,
-        http: reqwest::Client,
+        http: RateLimitedHttp,
         pool: Pool,
         secrets: SecretResolver,
         static_cache: StaticTripCache,
@@ -97,16 +98,12 @@ impl TripUpdatesWorker {
             .await
             .with_context(|| format!("resolving auth headers for '{}'", self.feed.slug))?;
 
-        let resp = self
+        let bytes = self
             .http
-            .get(&self.feed.trip_updates_url)
-            .headers(headers)
-            .send()
+            .get_bytes(&self.feed.trip_updates_url, headers)
             .await
-            .context("fetching TripUpdates feed")?
-            .error_for_status()?;
+            .context("fetching TripUpdates feed")?;
 
-        let bytes = resp.bytes().await.context("reading TripUpdates body")?;
         let feed_msg = FeedMessage::decode(bytes).context("decoding GTFS-RT protobuf")?;
 
         // Skip reprocessing if upstream feed header timestamp hasn't advanced

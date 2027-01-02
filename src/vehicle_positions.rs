@@ -1,5 +1,6 @@
 use crate::auth::{HeaderAuthConfig, SecretResolver};
 use crate::gtfs_rt::FeedMessage;
+use crate::http_limiter::RateLimitedHttp;
 use crate::static_cache::{StaticTripCache, StaticTripSnapshot};
 use crate::trip_key::{CompositeLookup, TripKeyMode};
 use crate::trip_updates::{gtfs_sec_to_utc, infer_service_date};
@@ -146,7 +147,7 @@ struct Tile38Payload {
 
 pub struct VehiclePositionsWorker {
     feed: VehicleFeedConfig,
-    http: reqwest::Client,
+    http: RateLimitedHttp,
     pool: Pool,
     tile38: Option<ConnectionManager>,
     secrets: SecretResolver,
@@ -163,7 +164,7 @@ pub struct VehiclePositionsWorker {
 impl VehiclePositionsWorker {
     pub fn new(
         feed: VehicleFeedConfig,
-        http: reqwest::Client,
+        http: RateLimitedHttp,
         pool: Pool,
         tile38: Option<ConnectionManager>,
         secrets: SecretResolver,
@@ -196,16 +197,12 @@ impl VehiclePositionsWorker {
             .await
             .with_context(|| format!("resolving auth headers for '{}'", self.feed.slug))?;
 
-        let resp = self
+        let bytes = self
             .http
-            .get(&self.feed.vehicle_pos_url)
-            .headers(headers)
-            .send()
+            .get_bytes(&self.feed.vehicle_pos_url, headers)
             .await
-            .context("fetching VehiclePositions feed")?
-            .error_for_status()?;
+            .context("fetching VehiclePositions feed")?;
 
-        let bytes = resp.bytes().await.context("reading VehiclePositions body")?;
         let feed_msg = FeedMessage::decode(bytes).context("decoding GTFS-RT protobuf")?;
 
         let now_utc = Utc::now();

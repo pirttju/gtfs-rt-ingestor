@@ -1,5 +1,6 @@
 use crate::auth::{HeaderAuthConfig, SecretResolver};
 use crate::gtfs_rt::{EntitySelector, FeedMessage, TimeRange, TranslatedString};
+use crate::http_limiter::RateLimitedHttp;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
 use deadpool_postgres::Pool;
@@ -76,7 +77,7 @@ struct AlertRow {
 
 pub struct ServiceAlertsWorker {
     feed: AlertFeedConfig,
-    http: reqwest::Client,
+    http: RateLimitedHttp,
     pool: Pool,
     secrets: SecretResolver,
     last_header_ts: Option<u64>,
@@ -85,7 +86,7 @@ pub struct ServiceAlertsWorker {
 impl ServiceAlertsWorker {
     pub fn new(
         feed: AlertFeedConfig,
-        http: reqwest::Client,
+        http: RateLimitedHttp,
         pool: Pool,
         secrets: SecretResolver,
     ) -> Self {
@@ -106,17 +107,13 @@ impl ServiceAlertsWorker {
             .await
             .with_context(|| format!("resolving auth headers for '{}'", self.feed.slug))?;
 
-        let resp = self
+        let bytes = self
             .http
-            .get(&self.feed.alerts_url)
-            .headers(headers)
-            .send()
+            .get_bytes(&self.feed.alerts_url, headers)
             .await
-            .context("fetching ServiceAlerts feed")?
-            .error_for_status()?;
+            .context("fetching ServiceAlerts feed")?;
 
-        let bytes = resp.bytes().await.context("reading ServiceAlerts body")?;
-        let feed_msg = FeedMessage::decode(bytes).context("decoding GTFS-RT alerts protobuf")?;
+        let feed_msg = FeedMessage::decode(bytes).context("decoding GTFS-RT protobuf")?;
 
         if let Some(ts) = feed_msg.header.timestamp {
             if self.last_header_ts == Some(ts) {
