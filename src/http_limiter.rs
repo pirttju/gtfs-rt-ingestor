@@ -103,7 +103,6 @@ impl RateLimitedHttp {
                 retry_secs,
                 "Upstream returned HTTP 429; pausing requests to this host"
             );
-            resp.error_for_status()?;
         }
 
         let resp = resp.error_for_status()?;
